@@ -798,7 +798,7 @@ fn compile_paths<B: BoundaryLayer>(
         })
 }
 
-async fn not_found() -> Error {
+pub(super) async fn not_found() -> Error {
     abort(404)
 }
 
@@ -817,11 +817,12 @@ fn compile_route<B: BoundaryLayer>(route: &Route, middleware: &MiddlewareConfig,
 
     let group_middleware = group_middleware(route, middleware);
     let limits = route.middleware.limits().or(group_middleware.limits());
+    let is_fallback = matches!(route.target, Target::Fallback(_));
 
     // When a route has no group or route middleware (the common case for API routes), fuse
     // `WithCurrentRoute`, `ResponseBoundary`, and `limits::Enforce` into one `.route_layer(...)`
     // so Axum doesn't erase each layer into a separate boxed `Route`.
-    if route.middleware.is_empty() && group_middleware.is_empty() {
+    if route.middleware.is_empty() && group_middleware.is_empty() && !is_fallback {
         return route.handler.clone().route_layer(
             tower::ServiceBuilder::new()
                 .layer(WithCurrentRoute {
@@ -837,13 +838,19 @@ fn compile_route<B: BoundaryLayer>(route: &Route, middleware: &MiddlewareConfig,
     let boundary = |method: MethodRouter| method.route_layer(serving.boundary.clone());
     let handler = route.handler.clone().layer(limits::Enforce);
     let handler = route.middleware.apply_to_route(boundary(handler), &boundary);
+    let handler = group_middleware.apply_to_route(handler, &boundary);
+    let current_route = WithCurrentRoute {
+        route: identity,
+        limits,
+    };
 
-    group_middleware
-        .apply_to_route(handler, &boundary)
-        .route_layer(WithCurrentRoute {
-            route: identity,
-            limits,
-        })
+    // A fallback's other methods skip its middleware but keep its route, so a `404` under the API
+    // prefix renders as JSON...
+    if is_fallback {
+        handler.fallback(not_found).layer(current_route)
+    } else {
+        handler.route_layer(current_route)
+    }
 }
 
 /// Records the route that matched, and its parameters, before the route's middleware run.

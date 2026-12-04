@@ -1274,6 +1274,44 @@ async fn fallback_routes_run_their_groups_middleware() {
     );
 }
 
+#[tokio::test]
+async fn only_get_and_head_requests_reach_fallbacks() {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| configure(config, Driver::Memory))
+        .with_routing(|routing, _| {
+            routing
+                .web(|route: &mut Router| {
+                    route.fallback(|| async { "web fallback" });
+                })
+                .api(|route: &mut Router| {
+                    route.get("/version", || async { "1" });
+                });
+        })
+        .create();
+
+    // A cross-site form posted to a missing page isn't refused for its CSRF token...
+    app.post("/missing")
+        .header("sec-fetch-site", "cross-site")
+        .await
+        .assert_not_found()
+        .assert_dont_see("web fallback")
+        .assert_cookie_missing("XSRF-TOKEN");
+    app.request(laravel::http::Method::HEAD, "/missing").await.assert_ok();
+
+    // Under the API prefix, the framework's fallback answers every method with JSON...
+    for response in [
+        app.get("/api/missing").await,
+        app.post("/api/missing").header("sec-fetch-site", "cross-site").await,
+        app.delete("/api").await,
+    ] {
+        response
+            .assert_not_found()
+            .assert_json(json!({ "message": "Not Found" }))
+            .assert_cookie_missing("laravel_session");
+    }
+}
+
 fn cookie_session_app(env: laravel::config::app::Environment) -> (Application, Arc<std::sync::Mutex<Vec<String>>>) {
     let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
     let reports = Arc::clone(&reported);
