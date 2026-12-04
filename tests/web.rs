@@ -1312,6 +1312,52 @@ async fn only_get_and_head_requests_reach_fallbacks() {
     }
 }
 
+#[tokio::test]
+async fn api_routes_refuse_other_methods_with_json() {
+    let app = |domain: Option<&'static str>| {
+        Application::configure()
+            .replace_env(Env::from_iter([("APP_ENV", "testing")]))
+            .with_config(|config, _| configure(config, Driver::Memory))
+            .with_routing(move |routing, _| {
+                routing
+                    .web(|route: &mut Router| {
+                        route.get("/about", || async { "about" });
+                    })
+                    .api(move |route: &mut Router| {
+                        route.get("/version", || async { "1" });
+                        if let Some(domain) = domain {
+                            route.domain(domain).group(|route| {
+                                route.get("/users", || async { "users" });
+                            });
+                        }
+                    });
+            })
+            .create()
+    };
+
+    // One host, where Axum answers the wrong method, and several, where the dispatcher does...
+    for (app, host) in [
+        (app(None), None),
+        (app(Some("admin.example.com")), Some("admin.example.com")),
+    ] {
+        let with_host = |request: TestRequest| match host {
+            Some(host) => request.header("host", host),
+            None => request,
+        };
+        with_host(app.post("/api/version"))
+            .await
+            .assert_status(405)
+            .assert_json(json!({ "message": "Method Not Allowed" }));
+        with_host(app.request(laravel::http::Method::OPTIONS, "/api/version"))
+            .await
+            .assert_ok();
+        with_host(app.post("/about"))
+            .await
+            .assert_status(405)
+            .assert_header("content-type", "text/html; charset=utf-8");
+    }
+}
+
 fn cookie_session_app(env: laravel::config::app::Environment) -> (Application, Arc<std::sync::Mutex<Vec<String>>>) {
     let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
     let reports = Arc::clone(&reported);

@@ -737,19 +737,32 @@ fn compile_paths<B: BoundaryLayer>(
     public_path: &Path,
     assets: Arc<Assets>,
 ) -> axum::Router {
-    let mut by_path: IndexMap<String, MethodRouter> = IndexMap::new();
+    let mut by_path: IndexMap<String, (MethodRouter, Option<&Route>)> = IndexMap::new();
 
     for (route, paths) in routes {
         let compiled = compile_route(route, middleware, serving);
 
         for path in paths {
-            let method_router = by_path.entry(path).or_default();
+            let (method_router, api_route) = by_path.entry(path).or_default();
             *method_router = std::mem::take(method_router).merge(compiled.clone());
+            if route.group == Some(Group::Api) {
+                api_route.get_or_insert(route);
+            }
         }
     }
 
     let mut router = axum::Router::new();
-    for (path, method_router) in by_path {
+    for (path, (method_router, api_route)) in by_path {
+        // A path with an API route answers other methods for that route, so its `405` is JSON...
+        let method_router = match api_route {
+            Some(route) => {
+                method_router.fallback_service(axum::routing::any(method_not_allowed).layer(WithCurrentRoute {
+                    route: identity(route),
+                    limits: Limits::default(),
+                }))
+            }
+            None => method_router,
+        };
         router = router.route(&path, method_router);
     }
 
@@ -788,22 +801,24 @@ fn compile_paths<B: BoundaryLayer>(
                 }
             }
         }))
-        // Axum adds Allow, and OPTIONS returns it with a successful response instead of a 405...
-        .method_not_allowed_fallback(|method: Method| async move {
-            if method == Method::OPTIONS {
-                StatusCode::OK.into_response()
-            } else {
-                abort(405).into_response()
-            }
-        })
+        .method_not_allowed_fallback(method_not_allowed)
+}
+
+/// Axum adds `Allow`, and `OPTIONS` returns it with a successful response instead of a `405`.
+async fn method_not_allowed(method: Method) -> axum::response::Response {
+    if method == Method::OPTIONS {
+        StatusCode::OK.into_response()
+    } else {
+        abort(405).into_response()
+    }
 }
 
 pub(super) async fn not_found() -> Error {
     abort(404)
 }
 
-fn compile_route<B: BoundaryLayer>(route: &Route, middleware: &MiddlewareConfig, serving: &Serving<B>) -> MethodRouter {
-    let identity = Arc::new(RouteIdentity {
+fn identity(route: &Route) -> Arc<RouteIdentity> {
+    Arc::new(RouteIdentity {
         handler: route.target.handler(),
         handler_name: route.target.to_string(),
         uri: Arc::from(route.uri.as_str()),
@@ -813,7 +828,11 @@ fn compile_route<B: BoundaryLayer>(route: &Route, middleware: &MiddlewareConfig,
         scoped_bindings: route.scoped_bindings,
         fields: super::pattern::fields(&route.uri),
         location: route.location,
-    });
+    })
+}
+
+fn compile_route<B: BoundaryLayer>(route: &Route, middleware: &MiddlewareConfig, serving: &Serving<B>) -> MethodRouter {
+    let identity = identity(route);
 
     let group_middleware = group_middleware(route, middleware);
     let limits = route.middleware.limits().or(group_middleware.limits());
