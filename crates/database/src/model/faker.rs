@@ -280,16 +280,21 @@ impl Faker {
             Bound::Unbounded => panic!("`float` needs a bounded range such as `0.0..=5.0`"),
         };
         assert!(low.is_finite(), "`float` bounds must be finite numbers");
+        // A range wider than `f64::MAX`, such as `f64::MIN..=f64::MAX`, has no finite width to
+        // sample. Halving such bounds is exact, so draw half the value and double it.
+        let scale = |high: f64| if (high - low).is_finite() { 1.0 } else { 2.0 };
         match range.end_bound() {
             Bound::Included(&high) => {
                 assert!(high.is_finite(), "`float` bounds must be finite numbers");
                 assert!(low <= high, "`float` needs a range with at least one value");
-                self.state.with_rng(|rng| rng.random_range(low..=high))
+                let scale = scale(high);
+                self.state.with_rng(|rng| rng.random_range(low / scale..=high / scale)) * scale
             }
             Bound::Excluded(&high) => {
                 assert!(high.is_finite(), "`float` bounds must be finite numbers");
                 assert!(low < high, "`float` needs a range with at least one value");
-                self.state.with_rng(|rng| rng.random_range(low..high))
+                let scale = scale(high);
+                self.state.with_rng(|rng| rng.random_range(low / scale..high / scale)) * scale
             }
             Bound::Unbounded => panic!("`float` needs a bounded range such as `0.0..=5.0`"),
         }
@@ -818,6 +823,18 @@ mod tests {
             assert!((0.0..=5.0).contains(&rating));
             let ratio = fake.float(0.0..1.0);
             assert!((0.0..1.0).contains(&ratio));
+        }
+    }
+
+    /// A range wider than `f64::MAX` has finite bounds, so it samples instead of panicking.
+    #[test]
+    fn float_samples_ranges_wider_than_the_largest_float() {
+        let mut fake = Faker { state: Arc::default() };
+        for _ in 0..100 {
+            let any = fake.float(f64::MIN..=f64::MAX);
+            assert!(any.is_finite());
+            let wide = fake.float(-1e308..1e308);
+            assert!((-1e308..1e308).contains(&wide));
         }
     }
 
