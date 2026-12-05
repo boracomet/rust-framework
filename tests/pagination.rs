@@ -722,6 +722,91 @@ async fn cursor_pages_follow_the_ordering_both_ways_on_sqlite() -> laravel::Resu
     cursor_contract(cursor_app(connection)).await
 }
 
+/// A cursor page compares its first ordered column on its own as well, so PostgreSQL can start an
+/// index scan at the cursor instead of filtering out every row before it.
+#[tokio::test]
+async fn cursor_pages_bound_their_first_ordered_column() -> laravel::Result<()> {
+    let mut connection = ConnectionConfig::new("sqlite::memory:");
+    connection.max_connections = 1;
+    let app = cursor_app(connection);
+    app.scope(seed_articles).await?;
+    let next = app
+        .scope(async || headlines().cursor_paginate::<Headline>(2).await)
+        .await?
+        .next_cursor()
+        .unwrap();
+
+    let (second, next_statements) = statements(&app, async || {
+        app.scope(async || headlines().cursor_paginate::<Headline>(2).cursor(next.as_str()).await)
+            .await
+    })
+    .await;
+    let second = second?;
+    let previous = second.previous_cursor().unwrap();
+    let (first, previous_statements) = statements(&app, async || {
+        app.scope(async || {
+            headlines()
+                .cursor_paginate::<Headline>(2)
+                .cursor(previous.as_str())
+                .await
+        })
+        .await
+    })
+    .await;
+    let by_author = || {
+        db::table("articles")
+            .select(["id", "author_id", "title", "published_at"])
+            .order_by(col("author_id"))
+            .order_by(col("published_at").desc())
+            .order_by(col("id").desc())
+    };
+    let after_author = app
+        .scope(async || by_author().cursor_paginate::<Headline>(2).await)
+        .await?
+        .next_cursor()
+        .unwrap();
+    let (by_author_second, three_columns) = statements(&app, async || {
+        app.scope(async || {
+            by_author()
+                .cursor_paginate::<Headline>(2)
+                .cursor(after_author.as_str())
+                .await
+        })
+        .await
+    })
+    .await;
+
+    assert_eq!(titles_of(&second, title), ["C", "B"]);
+    assert_eq!(titles_of(&first?, title), ["E", "D"]);
+    assert_eq!(
+        next_statements,
+        [concat!(
+            "select `id`, `title`, `published_at` from `articles` ",
+            "where `published_at` <= ? and (`published_at` < ? or (`published_at` = ? and `id` < ?)) ",
+            "order by `published_at` desc, `id` desc limit 3",
+        )]
+    );
+    assert_eq!(
+        previous_statements,
+        [concat!(
+            "select `id`, `title`, `published_at` from `articles` ",
+            "where `published_at` >= ? and (`published_at` > ? or (`published_at` = ? and `id` > ?)) ",
+            "order by `published_at` asc, `id` asc limit 3",
+        )]
+    );
+    assert_eq!(titles_of(&by_author_second?, title), ["C", "B"]);
+    assert_eq!(three_columns.len(), 1, "{three_columns:?}");
+    assert!(
+        three_columns[0].contains(concat!(
+            "where `author_id` >= ? and (`author_id` > ? or (`author_id` = ? and `published_at` <= ? ",
+            "and (`published_at` < ? or (`published_at` = ? and `id` < ?)))) ",
+        )),
+        "{three_columns:?}"
+    );
+
+    Ok(())
+}
+
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]

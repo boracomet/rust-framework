@@ -611,21 +611,28 @@ mod query {
 
     /// The rows past `cursor` in the order: those past its first column's value, or equal to it and
     /// past the rest.
+    ///
+    /// With more columns to compare, the first column is also bounded on its own, such as
+    /// `created_at <= ? and (created_at < ? or (created_at = ? and id < ?))`. The `or` already
+    /// implies the bound, so the rows are the same, but PostgreSQL can't start an index scan from
+    /// the `or` alone: it would read the index from the start of the order and filter out every
+    /// row before the cursor.
     fn after(orders: &[Ordered], cursor: &Cursor, direction: &impl Fn(&Ordered) -> Direction) -> Condition {
         let (order, rest) = orders.split_first().expect("a cursor query has an ordering");
         let value = cursor
             .value(&order.key)
             .cloned()
             .expect("the cursor has every ordered column");
-        let past = match direction(order) {
-            Direction::Asc => order.compared.clone().gt(value.clone()),
-            Direction::Desc => order.compared.clone().lt(value.clone()),
+        let compared = || order.compared.clone();
+        let (past, bound) = match direction(order) {
+            Direction::Asc => (compared().gt(value.clone()), compared().ge(value.clone())),
+            Direction::Desc => (compared().lt(value.clone()), compared().le(value.clone())),
         };
         if rest.is_empty() {
             return past;
         }
 
-        past | (order.compared.clone().eq(value) & after(rest, cursor, direction))
+        bound & (past | (compared().eq(value) & after(rest, cursor, direction)))
     }
 
     /// Fail when a row holds NULL in an ordered column. A cursor can't place such a row, so pages
