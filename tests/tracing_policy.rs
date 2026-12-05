@@ -182,6 +182,27 @@ fn sqlite() -> laravel::Result<db::Connection<db::sqlx::Sqlite>> {
         .typed::<db::sqlx::Sqlite>()
 }
 
+/// A handler whose process runs past its timeout after writing planted output.
+async fn import() -> laravel::Result<String> {
+    let _processes = laravel::process::fake().with("*", laravel::process::result().output(BODY).timed_out());
+    laravel::process::run(["bash", "import.sh"]).await?;
+
+    Ok("imported".into())
+}
+
+/// A handler whose process exits with code 2 after writing planted output.
+async fn export() -> laravel::Result<String> {
+    let _processes = laravel::process::fake().with(
+        "*",
+        laravel::process::result().output(BODY).error_output(BODY).exit_code(2),
+    );
+    laravel::process::run(["bash", "export.sh"])
+        .await?
+        .ensure_successful()?;
+
+    Ok("exported".into())
+}
+
 /// Every traced path, with the planted values. Failures are the point, so they're ignored here and
 /// checked in the exported spans.
 async fn plant() -> laravel::Result<&'static str> {
@@ -364,6 +385,8 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
             routing.routes(|route: &mut Router| {
                 route.get("/plant", plant);
                 route.post("/charge", charge);
+                route.post("/import", import);
+                route.post("/export", export);
                 route.post("/slack/interactions", laravel::slack::interactions);
                 route.post("/refund", async || {
                     Err::<String, _>(laravel::Error::msg("the refund gateway timed out"))
@@ -383,6 +406,8 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
 
     app.get("/plant").await.assert_ok();
     app.post("/charge").await.assert_status(500);
+    app.post("/import").await.assert_status(500);
+    app.post("/export").await.assert_status(500);
     app.post("/refund").await.assert_status(500);
     app.get("/gateway").await.assert_status(502);
     app.get("/unavailable").await.assert_status(503);
@@ -423,6 +448,12 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
         Row::new("POST /charge", SpanKind::Server)
             .has("http.response.status_code", 500)
             .fails("1", "database error 1"),
+        Row::new("POST /import", SpanKind::Server)
+            .has("http.response.status_code", 500)
+            .fails("timeout", "the process timed out"),
+        Row::new("POST /export", SpanKind::Server)
+            .has("http.response.status_code", 500)
+            .fails("2", "exited with code 2"),
         Row::new("POST /refund", SpanKind::Server)
             .has("http.response.status_code", 500)
             .fails("_OTHER", "the refund gateway timed out"),

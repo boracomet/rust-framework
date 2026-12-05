@@ -229,6 +229,24 @@ impl fmt::Debug for ProcessTimedOut {
 
 impl StdError for ProcessTimedOut {}
 
+// A failed or timed-out process's message holds its command line and the end of its output, so a
+// span it fails exports only how the process ended.
+inventory::submit! {
+    crate::foundation::telemetry::Summarizer(|error| {
+        use crate::foundation::telemetry::Summary;
+
+        if let Some(failed) = error.downcast_ref::<ProcessFailed>() {
+            return Some(match failed.result.exit_code {
+                Some(code) => Summary::exit_code(i64::from(code)),
+                None => Summary::new("signal", "the process exited with a signal"),
+            });
+        }
+        error
+            .is::<ProcessTimedOut>()
+            .then(|| Summary::new("timeout", "the process timed out"))
+    })
+}
+
 fn write_output(f: &mut fmt::Formatter<'_>, result: &ProcessResult) -> fmt::Result {
     for (title, output) in [("Output", result.output()), ("Error output", result.error_output())] {
         let output = output.trim_end();
@@ -288,6 +306,39 @@ mod tests {
             .to_string();
 
         assert!(message.ends_with(&format!("\n\nOutput:\n…{}", "b".repeat(MESSAGE_OUTPUT_LIMIT))));
+    }
+
+    #[test]
+    fn failures_and_timeouts_export_summaries_without_the_command_or_output() {
+        use crate::foundation::telemetry::Failure;
+
+        let summary = |error: crate::Error| {
+            let summary = error.summary();
+            (summary.error_type, summary.description)
+        };
+        let failed = |exit_code| {
+            let result = result(exit_code, "PlantedOutput", "PlantedErrorOutput");
+            crate::Error::from(result.ensure_successful().unwrap_err())
+        };
+        let timed_out = |idle| ProcessTimedOut {
+            result: Box::new(result(None, "PlantedOutput", "PlantedErrorOutput")),
+            timeout: Duration::from_secs(30),
+            idle,
+        };
+
+        assert_eq!(summary(failed(Some(2))), ("2".into(), "exited with code 2".into()));
+        assert_eq!(
+            summary(failed(None)),
+            ("signal".into(), "the process exited with a signal".into())
+        );
+        for idle in [false, true] {
+            assert_eq!(
+                summary(timed_out(idle).into()),
+                ("timeout".into(), "the process timed out".into())
+            );
+        }
+        let wrapped = crate::Error::from(timed_out(false)).context("importing PlantedContext");
+        assert_eq!(summary(wrapped), ("timeout".into(), "the process timed out".into()));
     }
 
     #[test]
