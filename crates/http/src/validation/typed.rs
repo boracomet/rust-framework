@@ -854,7 +854,13 @@ macro_rules! integer {
                             error.kind(),
                             std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
                         ) => Some(Err(())),
-                        Err(_) => None,
+                        // An unsigned type can't parse a sign, so read text such as `-1` the way
+                        // a JSON number is read, and report it as out of the type's range.
+                        Err(_) => text
+                            .trim()
+                            .parse::<i128>()
+                            .ok()
+                            .map(|number| <$kind>::try_from(number).map_err(|_| ())),
                     }
                     Slot::Value(_) | Slot::Object(_) => None,
                 };
@@ -1833,6 +1839,16 @@ mod tests {
     fn values_out_of_the_types_range_say_so() {
         let invalid = read::<NewUser>(&json!({ "name": "Taylor", "age": "300" })).unwrap_err();
 
+        assert_eq!(errors(&invalid), [("age", "The age field must be between 0 and 255.")]);
+    }
+
+    #[test]
+    fn negative_text_for_an_unsigned_type_is_out_of_its_range() {
+        // A form sends every value as text, so `"-1"` fails the way JSON's `-1` does.
+        let invalid = read::<NewUser>(&json!({ "name": "Taylor", "age": "-1" })).unwrap_err();
+        assert_eq!(errors(&invalid), [("age", "The age field must be between 0 and 255.")]);
+
+        let invalid = read::<NewUser>(&json!({ "name": "Taylor", "age": -1 })).unwrap_err();
         assert_eq!(errors(&invalid), [("age", "The age field must be between 0 and 255.")]);
     }
 
